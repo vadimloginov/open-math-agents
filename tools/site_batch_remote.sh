@@ -31,11 +31,15 @@
 # exit is logged (a lease ends only a batch's queued jobs, not its running ones). A file is sent as its exact bytes
 # (CR, CRLF kept), only when they hash to the receipt's blob and are UTF-8 (else it is checked here).
 # Waves (land): every BATCH_WAVE_SECONDS (150), and at once when nothing is in flight and files were accepted since the
-# last wave, the files accepted so far land (land_accepted: the same plan, push and refusal rules) and the decided files
-# are reported (report_wave: a row the site did not acknowledge is sent again). Once the claim lapsed or its landing
+# last wave (once SITE_WAVE_MIN_SECONDS, 0, passed since it: 9 Dec, with 5 s checks the server drained often and a
+# claim pushed 1-3 files every ~150 s, 12 pushes in an hour, taking most of the shared push gap's slots; batch-pr.yml
+# passes both from the repository variables SITE_WAVE_SECONDS / SITE_WAVE_MIN_SECONDS; not due: they land at the end;
+# never held back while a file waits for a prerequisite accepted in this claim: r_depwait), the files accepted so far
+# land (land_accepted: the same plan, push and refusal rules) and the decided files are reported (report_wave: a row the site did not acknowledge is sent again). Once the claim lapsed or its landing
 # stopped, nothing more is sent and nothing is checked here: the files not decided go back, keeping their place.
 # Verdicts (each needs env_commit, the main the server checked against, to be a commit of main (refs/batch/main) that
 # contains the commit the file was sent on: else it is the server's doing, r_infra):
+#   rejected (proof size only)      checked here against this runner's proof limits, including per-proof exceptions
 #   rejected (a genuine Lean error)  final, if the file's prerequisites at env_commit are those it was meant to be
 #                                   checked against (START's for one not in the claim, the claim's own blob for one in
 #                                   it), and its own path there is as on START (the shortest-proof rule); else checked
@@ -108,6 +112,7 @@
 # r_exit from the EXIT trap; DELETE tried 3 times, a 404 is done, all of them within 30 s at the end of the checks and
 # 90 s at the exit; a failed cancel is tried again at the exit, and what is left open logged).
 # Env: SITE_REMOTE_TRY_TIMEOUT (1800, 60..3600), SITE_REMOTE_LEASE (900, 60..7200), BATCH_WAVE_SECONDS (150),
+# SITE_WAVE_MIN_SECONDS (0),
 # SITE_REMOTE_TAIL (600: no wait for verdicts closer than this to the run's deadline), SITE_REMOTE_WAIT_MAX (the longest
 # wait for the verdicts: land 5400, then the files go back; check 300, then they are checked here),
 # SITE_REMOTE_LOST_SECONDS (600: the server unanswered for this long while polling, waves and waits not counted, the
@@ -193,6 +198,19 @@ r_rejdep() {
   j=$(index_of "$pre") || return 0
   [[ $j != "$i" && ${VERDICT[$j]} == rejected ]] || return 0
   unset "LOCAL[$i]"; VERDICT[$i]=rejected; REASON[$i]="its prerequisite $pre in this claim was not merged"
+}
+# r_depwait: how many files wait to be sent for a prerequisite in this claim that was accepted and has not landed yet
+# (a wave lands it, then they go in the next round): with any, the "nothing in flight" wave is never held back by
+# SITE_WAVE_MIN_SECONDS (else the loop ends with nothing in flight and they would go back unchecked)
+r_depwait() {
+  local k pre j n=0
+  for (( k = 0; k < N; k++ )); do
+    [[ -z ${VERDICT[$k]} && -z ${WAIT[$k]:-} && -z ${RSTATE[$k]:-} && -z ${LOCAL[$k]:-} ]] || continue
+    pre=$(prerequisite_of "${PATHS[$k]}") || continue
+    j=$(index_of "$pre") || continue
+    [[ $j != "$k" && ${VERDICT[$j]} == accepted && -z ${LANDED_AT[$j]:-} ]] && n=$(( n + 1 ))
+  done
+  echo "$n"
 }
 r_inflight() { local k n=0; for (( k = 0; k < N; k++ )); do [[ ${RSTATE[$k]:-} == sent && -z ${VERDICT[$k]} ]] && n=$(( n + 1 )); done; echo "$n"; }
 r_unlanded() { local k n=0; for (( k = 0; k < N; k++ )); do [[ ${VERDICT[$k]} == accepted && -z ${LANDED_AT[$k]:-} ]] && n=$(( n + 1 )); done; echo "$n"; }
@@ -490,7 +508,8 @@ r_env_ok() {
 # r_blob <commit> <path>: the blob id of <path> in <commit>'s tree ("-" when absent); from the tree alone (ls-tree: never
 # a blob fetch in the blob-less clone, as on_tree); 2 when the tree cannot be read
 r_blob() {
-  local o; o=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" ls-tree "$1" -- "$2" 2>/dev/null) || return 2
+  local o; tree_ready "$1" || return 2   # (the rented work job's tree-less clone: fetched once per commit)
+  o=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" ls-tree "$1" -- "$2" 2>/dev/null) || return 2
   if [[ -z $o ]]; then echo -; else o=${o#* blob }; echo "${o%%$'\t'*}"; fi
 }
 # r_ctx_same <index> <main>: 0 when every prerequisite of the file (its chain up to its statement, as
@@ -651,6 +670,13 @@ r_verdict() {
   fi
   case $v in
     rejected)   # (CHECKED: checked, by the server: its stored needsLocal no longer holds by itself, needs_lean)
+      # A server on older proof limits can refuse a proof the official checker should verify.
+      # The log preview above may stop before a second lint error.
+      if [[ ${PATHS[$i]} == proofs/* ]] && jq -e '
+        .reason | strings | test("\\A\\s*lint(?:\\s+\\(trusted\\s+re-check\\))?:\\s+file\\s+larger\\s+than\\s+[0-9]+\\s+KiB\\s*\\z"; "i")
+      ' "$f" >/dev/null 2>&1; then
+        r_local "$i" "recheck the proof size limit ($reason)"; return
+      fi
       err=$(jq -r '.log // ""' "$f" 2>/dev/null | grep -m1 -E ':[0-9]+:[0-9]+: error' | cut -c1-200)
       VERDICT[$i]=rejected; CHECKED["$i"]=1; REASON[$i]=$(printf '%s' "${reason:-Lean error}${err:+: $err}" | tr '\n' ' ' | cut -c1-300) ;;
     accepted)   # (landable: above; a file with counts (slow or runnerFaults) that passed: slowPassed if it goes back
@@ -820,7 +846,9 @@ r_nap() {
   d=$(r_budget 86400); (( d >= 1 )) || return 0
   (( r_hold > now )) && s=$(( r_hold - now ))
   (( d < s )) && s=$d
-  if [[ $r_acc == land ]] && (( $(r_unlanded) > 0 )); then d=$(( r_last_wave + r_wave_s - now )); (( d < s )) && s=$d; fi
+  if [[ $r_acc == land ]] && (( $(r_unlanded) > 0 )); then d=$(( r_last_wave + r_wave_s - now )); (( d < s )) && s=$d
+    # (and the "nothing in flight" wave's minimum, SITE_WAVE_MIN_SECONDS: a nap for room never sleeps past it)
+    d=$(( r_last_wave + r_wave_min - now )); (( d > 0 && d < s )) && s=$d; fi
   (( s < 1 )) && s=1
   sleep "$s"
 }
@@ -882,7 +910,7 @@ r_exit() {   # (after renewal_stop: no renewal races the cancels; the wait's bud
 # r_params: the remote settings (remote_checks', and the land job's, tools/site_split.sh, for r_verdict)
 r_params() {
   r_try=$(r_num "${SITE_REMOTE_TRY_TIMEOUT:-}" 1800 60 3600)
-  r_wave_s=$(r_num "${BATCH_WAVE_SECONDS:-}" 150 1 86400); r_tail=$(r_num "${SITE_REMOTE_TAIL:-}" 600 0 86400)
+  r_wave_s=$(r_num "${BATCH_WAVE_SECONDS:-}" 150 1 86400); r_wave_min=$(r_num "${SITE_WAVE_MIN_SECONDS:-}" 0 0 86400); r_tail=$(r_num "${SITE_REMOTE_TAIL:-}" 600 0 86400)
   r_lost=$(r_num "${SITE_REMOTE_LOST_SECONDS:-}" 600 30 86400); r_429=$(r_num "${SITE_REMOTE_429_TRIES:-}" 3 1 10)
   r_roomwait=$(r_num "${SITE_REMOTE_ROOM_SECONDS:-}" 30 1 600); r_minpart=$(r_num "${SITE_REMOTE_MIN_PART:-}" 8 1 500)
   # (a Lean timeout is the author's only when Lean had (nearly) the whole try: lts-check's timeout_s is Lean's own limit)
@@ -963,7 +991,7 @@ remote_checks() {
     # (resv: no wave within 30 s of the wait's end, and none lands past it (land_until): the time kept for the checks
     # here is never spent on pushes; what was accepted lands after those checks)
     # (SITE_SPLIT=work, the rented runner: no wave, nothing lands there; its accepted files go to the land job, result.json)
-    if [[ $r_acc == land && ${SPLIT:-} != work ]] && (( unl > 0 )) && { (( n == 0 && unl != r_wave_unl )) || (( now - r_last_wave >= r_wave_s )); } &&
+    if [[ $r_acc == land && ${SPLIT:-} != work ]] && (( unl > 0 )) && { (( n == 0 && unl != r_wave_unl )) && { (( now - r_last_wave >= r_wave_min )) || (( $(r_depwait) > 0 )); } || (( now - r_last_wave >= r_wave_s )); } &&
        { (( ! resv )) || (( now + 30 < r_until )); }; then
       if (( resv )); then land_until=$r_until; fi
       r_wave; land_until=0; continue

@@ -2,7 +2,7 @@ import { guarded, json } from "@/lib/desk";
 import { verifyWorkflowToken } from "@/lib/ghoidc";
 import { getPrList } from "@/lib/submissions";
 import { cachedJSON } from "@/lib/edgecache";
-import { EARLIEST_TTL, PATH_SHAPE_RE, HANDLE_RE, QUEUE_BODY_MAX, earliestCacheKey, earliestView, parseCredits, parseResults, readLimited, restoreGate } from "@/lib/submitcore";
+import { BLOCKERS_MAX, BLOCKERS_TTL, EARLIEST_TTL, PATH_SHAPE_RE, HANDLE_RE, QUEUE_BODY_MAX, earliestCacheKey, earliestView, openPrSet, parseCredits, parseResults, readLimited, restoreGate } from "@/lib/submitcore";
 import { mainIndexMaxAgeMs, submitLive, submitLiveStrict, submitRestoreGuard, submitRestoreGuardStrict, submitSeqMark, submitStore } from "@/lib/submitenv";
 import { isShorter, mainInvalidateAction, mainStateAction, mainSyncAction, normLen } from "@/lib/mainindex";
 import { purgeCandidatesAction, purgeConfirmAction, purgeGate } from "@/lib/mainpurge";
@@ -15,7 +15,7 @@ const MAX_FILES = 200, MAX_BYTES = 8_000_000;
 
 /**
  * GET /api/queue: whether the site is live and how many receipts stand where (public; the counts are at most a minute
- * old, per isolate: D1SubmitStore.counts).
+ * old: up to 30 s in D1SubmitStore.counts and 30 s in the shared cache).
  * GET /api/queue?view=earliest&paths=<file>,...&by=<author>: for each file, the earliest receipt not yet landed or
  * rejected from another author (the batch job's filing order: an earlier receipt goes before a later pull request);
  * without by=, the earliest and ("other") the earliest from another handle, for any author (the merger asks for up to
@@ -38,7 +38,9 @@ async function get(req: Request) {
     return json(await cachedJSON(await earliestCacheKey(paths, by), EARLIEST_TTL, () => earliestView(store, true, paths, by)));
   }
   if (!store) return json({ enabled: false, live: false });
-  return json({ enabled: true, live: await submitLive(), counts: await store.counts() });
+  // Only the aggregate is shared. The live switch, restore guard and all claim decisions stay independent.
+  const [live, counts] = await Promise.all([submitLive(), cachedJSON("submit-counts-v1", 30, () => store.counts(), { global: true })]);
+  return json({ enabled: true, live, counts });
 }
 
 /**
@@ -108,8 +110,28 @@ async function post(req: Request) {
       // needsLocal, checked there; echoed too. Both at once ask for nothing: refused
       const needsLocalOnly = b.needsLocalOnly === true;
       if (noLocal && needsLocalOnly) return json({ error: "bad_request", hint: "noLocal and needsLocalOnly" }, 400);
-      const files = await store.claim(n, MAX_BYTES, b.claim, LEASE_SECONDS, now, new Date(cutoff).toISOString(), { main, noLocal, needsLocalOnly });
-      return json({ live: true, claim: b.claim, leaseSeconds: LEASE_SECONDS, listAt: list!.at, files, ...(noLocal ? { noLocal: true } : {}), ...(needsLocalOnly ? { needsLocalOnly: true } : {}) });
+      // openPrs: every open pull request, [batch] ones included, not rejected, from the merger's list (fresh: getPrList;
+      // its `open`, published by /api/pending; none on a list from before it: nothing held), so files deferred behind
+      // one still open are not claimed only to be deferred again (lib/submitstore.ts ORDER_HOLD_SECONDS)
+      const openPrs = openPrSet(list!.open);
+      const started = Date.now();
+      let replay = false;
+      const files = await store.claim(n, MAX_BYTES, b.claim, LEASE_SECONDS, now, new Date(cutoff).toISOString(),
+        { main, noLocal, needsLocalOnly, openPrs, onReplay: () => { replay = true; } }).catch((e: unknown) => {
+        // Keep payloads, tokens, file names and raw D1 errors out of this diagnostic.
+        const message = String(e);
+        const reason = /time.?out|timed out/i.test(message) ? "timeout" : /overload|busy/i.test(message) ? "busy"
+          : /too many|limit/i.test(message) ? "limit" : /D1_ERROR/i.test(message) ? "d1" : "other";
+        console.error({ event: "queue_claim_failed", reason, replay, elapsedMs: Date.now() - started });
+        throw e;
+      });
+      // A repeated id with no current files can also mean an interrupted or still running
+      // request. Never tell the lane that the entire queue is empty in that case.
+      const state = files.length ? "assigned" : replay ? "unconfirmed" : "empty";
+      return json({ live: true, claim: b.claim, leaseSeconds: LEASE_SECONDS, listAt: list!.at, files,
+        claimState: state, claimMs: Date.now() - started,
+        ...(state === "unconfirmed" ? { note: "Repeated claim has no confirmed files. Preserve its lease and retry with a fresh id." } : {}),
+        ...(noLocal ? { noLocal: true } : {}), ...(needsLocalOnly ? { needsLocalOnly: true } : {}) });
     }
     case "renew": {
       if (typeof b.claim !== "string") return json({ error: "bad_request" }, 400);
@@ -151,12 +173,20 @@ async function post(req: Request) {
         : await purgeConfirmAction(store, b, now, { isShorter }, whole);
       return json(r.body, r.status);
     }
+    case "blockers": {
+      // the open batches queued receipts wait behind (their filing-order deferral), with how many authors and receipts
+      // wait on each, most first: tools/batch_pr.sh --loop takes them first. Cached BLOCKERS_TTL seconds (stale up to
+      // 600 s more while one isolate refreshes it); nothing while the site is not live
+      if (!(await submitLive())) return json({ live: false, blockers: [] });
+      return json(await cachedJSON("queue-blockers-v2", BLOCKERS_TTL, async () =>
+        ({ live: true, blockers: await store.blockingBatches(BLOCKERS_MAX) }), { staleFor: 600 }));
+    }
     case "main_invalidate": {
       const r = await mainInvalidateAction(store, b, now);
       return json(r.body, r.status);
     }
     default:
-      return json({ error: "bad_request", hint: "action: claim | renew | report | credit | owed | release | main_state | main_sync | main_invalidate | purge_candidates | purge_confirm" }, 400);
+      return json({ error: "bad_request", hint: "action: claim | renew | report | credit | owed | release | blockers | main_state | main_sync | main_invalidate | purge_candidates | purge_confirm" }, 400);
   }
 }
 export const GET = guarded(get);
