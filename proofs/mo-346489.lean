@@ -33,8 +33,8 @@ def PM : Matrix (Fin 6) (Fin 6) ℤ :=
      0, 1, -1, 0, 1, 1; 1, 0, 0, 1, -1, 1; 1, 0, 0, 1, 1, -1]
 
 lemma lap_entry {V : Type*} [Fintype V] [DecidableEq V] (G : SimpleGraph V) [DecidableRel G.Adj]
-    (i j : V) : G.lapMatrix ℝ i j =
-      if i = j then ∑ k, (if G.Adj i k then (1 : ℝ) else 0) else if G.Adj i j then -1 else 0 := by
+    (i j : V) : G.lapMatrix ℚ i j =
+      if i = j then ∑ k, (if G.Adj i k then (1 : ℚ) else 0) else if G.Adj i j then -1 else 0 := by
   by_cases h : i = j
   · subst h
     simp [SimpleGraph.lapMatrix, SimpleGraph.degMatrix, SimpleGraph.degree_eq_sum_if_adj]
@@ -50,14 +50,14 @@ lemma entH : ∀ i j : Fin 6, (if i = j then ∑ k, (if (mk EH).Adj i k then (1 
   intro i j; fin_cases i <;> fin_cases j <;> decide
 
 lemma lapG [inst : DecidableEq (Fin 6)] [d : DecidableRel (mk EG).Adj] :
-    (mk EG).lapMatrix ℝ = MG.map (Int.cast : ℤ → ℝ) := by
+    (mk EG).lapMatrix ℚ = MG.map (Int.cast : ℤ → ℚ) := by
   ext i j
   rw [lap_entry, Matrix.map_apply, ← entG i j]
   push_cast
   congr! 
   
 lemma lapH [inst : DecidableEq (Fin 6)] [d : DecidableRel (mk EH).Adj] :
-    (mk EH).lapMatrix ℝ = MH.map (Int.cast : ℤ → ℝ) := by
+    (mk EH).lapMatrix ℚ = MH.map (Int.cast : ℤ → ℚ) := by
   ext i j
   rw [lap_entry, Matrix.map_apply, ← entH i j]
   push_cast
@@ -67,59 +67,27 @@ lemma int1 : PM * MG = MH * PM := by decide
 lemma int2 : PMᵀ * PM = Matrix.diagonal (fun _ => 4) := by decide
 lemma int3 : PM * PMᵀ = Matrix.diagonal (fun _ => 4) := by decide
 
-lemma map4 : ((Matrix.diagonal (fun _ => 4) : Matrix (Fin 6) (Fin 6) ℤ)).map (Int.castRingHom ℝ) =
-    (4 : ℝ) • 1 := by
+lemma map4 : ((Matrix.diagonal (fun _ => 4) : Matrix (Fin 6) (Fin 6) ℤ)).map (Int.castRingHom ℚ) =
+    (4 : ℚ) • 1 := by
   ext i j
   by_cases h : i = j <;> simp [Matrix.map_apply, Matrix.smul_apply, h]
 
 lemma charpoly6 [DecidableRel (mk EG).Adj] [DecidableRel (mk EH).Adj] :
-    ((mk EG).lapMatrix ℝ).charpoly = ((mk EH).lapMatrix ℝ).charpoly := by
+    ((mk EG).lapMatrix ℚ).charpoly = ((mk EH).lapMatrix ℚ).charpoly := by
   rw [lapG, lapH]
-  change (MG.map (Int.castRingHom ℝ)).charpoly = (MH.map (Int.castRingHom ℝ)).charpoly
-  set f := Int.castRingHom ℝ
+  change (MG.map (Int.castRingHom ℚ)).charpoly = (MH.map (Int.castRingHom ℚ)).charpoly
+  set f := Int.castRingHom ℚ
   have e1 : PM.map f * MG.map f = MH.map f * PM.map f := by
     rw [← Matrix.map_mul, ← Matrix.map_mul, int1]
-  have e2 : (PM.map f)ᵀ * PM.map f = (4 : ℝ) • 1 := by
+  have e2 : (PM.map f)ᵀ * PM.map f = (4 : ℚ) • 1 := by
     rw [← Matrix.transpose_map, ← Matrix.map_mul, int2, map4]
-  have e3 : PM.map f * (PM.map f)ᵀ = (4 : ℝ) • 1 := by
+  have e3 : PM.map f * (PM.map f)ᵀ = (4 : ℚ) • 1 := by
     rw [← Matrix.transpose_map, ← Matrix.map_mul, int3, map4]
-  have e4 : MH.map f = (PM.map f * MG.map f) * ((1 / 4 : ℝ) • (PM.map f)ᵀ) := by
+  have e4 : MH.map f = (PM.map f * MG.map f) * ((1 / 4 : ℚ) • (PM.map f)ᵀ) := by
     rw [e1, Matrix.mul_assoc, Matrix.mul_smul, e3, smul_smul]
     norm_num
   rw [e4, Matrix.charpoly_mul_comm, ← Matrix.mul_assoc, Matrix.smul_mul, e2, smul_smul]
   norm_num
-
-lemma charpoly6g [inst : DecidableEq (Fin 6)] [DecidableRel (mk EG).Adj]
-    [DecidableRel (mk EH).Adj] :
-    ((mk EG).lapMatrix ℝ).charpoly = ((mk EH).lapMatrix ℝ).charpoly := by
-  obtain rfl : inst = instDecidableEqFin 6 := Subsingleton.elim _ _
-  exact charpoly6
-
-lemma connG : (mk EG).Connected := by
-  have h : ∀ v : Fin 6, (mk EG).Reachable v 0 := by
-    have a : ∀ i j : Fin 6, (mk EG).Adj i j → (mk EG).Reachable i j := fun _ _ h => h.reachable
-    intro v
-    fin_cases v
-    · exact SimpleGraph.Reachable.refl _
-    · exact (a 1 4 (by decide)).trans (a 4 0 (by decide))
-    · exact a 2 0 (by decide)
-    · exact a 3 0 (by decide)
-    · exact a 4 0 (by decide)
-    · exact a 5 0 (by decide)
-  exact ⟨fun u v => (h u).trans (h v).symm⟩
-
-lemma connH : (mk EH).Connected := by
-  have h : ∀ v : Fin 6, (mk EH).Reachable v 0 := by
-    have a : ∀ i j : Fin 6, (mk EH).Adj i j → (mk EH).Reachable i j := fun _ _ h => h.reachable
-    intro v
-    fin_cases v
-    · exact SimpleGraph.Reachable.refl _
-    · exact (a 1 2 (by decide)).trans (a 2 0 (by decide))
-    · exact a 2 0 (by decide)
-    · exact (a 3 2 (by decide)).trans (a 2 0 (by decide))
-    · exact a 4 0 (by decide)
-    · exact a 5 0 (by decide)
-  exact ⟨fun u v => (h u).trans (h v).symm⟩
 
 lemma triG : ¬ (mk EG).CliqueFree 3 := by
   intro h
@@ -139,66 +107,9 @@ lemma noniso {V : Type*} {G H : SimpleGraph V} (hG : ¬ G.CliqueFree 3) (hH : H.
   rintro ⟨φ⟩
   exact hG (hH.comap φ.isContained)
 
-/-- Laplacian charpoly of a graph mapped along an embedding. -/
-lemma charpoly_map_emb {V W : Type*} [Fintype V] [DecidableEq V] [Fintype W] [DecidableEq W]
-    (f : V ↪ W) (G : SimpleGraph V) [DecidableRel G.Adj] [DecidableRel (G.map f).Adj] :
-    ((G.map f).lapMatrix ℝ).charpoly =
-      (G.lapMatrix ℝ).charpoly * X ^ Fintype.card ↥(Set.range f)ᶜ := by
-  classical
-  let e : V ⊕ ↥(Set.range f)ᶜ ≃ W :=
-    (Equiv.sumCongr (Equiv.ofInjective f f.injective) (Equiv.refl _)).trans
-      (Equiv.Set.sumCompl (Set.range f))
-  have el : ∀ v, e (Sum.inl v) = f v := fun v => by simp [e]
-  have er : ∀ c, e (Sum.inr c) = c.1 := fun c => by simp [e]
-  have adj1 : ∀ a b, (G.map f).Adj (f a) (f b) ↔ G.Adj a b := fun a b => by simp
-  have adj2 : ∀ (c : ↥(Set.range f)ᶜ) w, ¬ (G.map f).Adj c.1 w := by
-    intro c w h
-    rw [SimpleGraph.map_adj] at h
-    obtain ⟨u, v, -, hu, -⟩ := h
-    exact c.2 ⟨u, hu⟩
-  have key : ((G.map f).lapMatrix ℝ).submatrix e e =
-      Matrix.fromBlocks (G.lapMatrix ℝ) 0 0 (0 : Matrix ↥(Set.range f)ᶜ ↥(Set.range f)ᶜ ℝ) := by
-    ext x y
-    rw [Matrix.submatrix_apply, lap_entry]
-    rcases x with i | c <;> rcases y with j | c'
-    · rw [el, el, Matrix.fromBlocks_apply₁₁, lap_entry]
-      simp only [f.injective.eq_iff, adj1]
-      congr 1
-      calc (∑ k, if (G.map f).Adj (f i) k then (1 : ℝ) else 0)
-          = ∑ k ∈ Finset.univ.map f, if (G.map f).Adj (f i) k then (1 : ℝ) else 0 := by
-            symm
-            apply Finset.sum_subset (Finset.subset_univ _)
-            intro w _ hw
-            rw [if_neg]
-            intro h
-            rw [SimpleGraph.map_adj] at h
-            obtain ⟨u, v, -, -, hv⟩ := h
-            exact hw (by simp [← hv])
-        _ = ∑ v, if (G.map f).Adj (f i) (f v) then (1 : ℝ) else 0 := Finset.sum_map _ _ _
-        _ = _ := by simp only [adj1]
-    · rw [el, er, Matrix.fromBlocks_apply₁₂]
-      have h1 : f i ≠ c'.1 := fun h => c'.2 ⟨i, h⟩
-      have h2 : ¬ (G.map f).Adj (f i) c'.1 := fun h => adj2 c' _ h.symm
-      simp [h1, h2]
-    · rw [el, er, Matrix.fromBlocks_apply₂₁]
-      have h1 : c.1 ≠ f j := fun h => c.2 ⟨j, h.symm⟩
-      simp [h1, adj2 c]
-    · rw [er, er, Matrix.fromBlocks_apply₂₂]
-      simp [adj2 c]
-  have h1 : ((G.map f).lapMatrix ℝ).charpoly =
-      (((G.map f).lapMatrix ℝ).submatrix e e).charpoly :=
-    (Matrix.charpoly_reindex e.symm ((G.map f).lapMatrix ℝ)).symm
-  rw [h1, key, Matrix.charpoly_fromBlocks_zero₁₂, Matrix.charpoly_zero]
-
 end OMA.Aux346489
 
-open Classical in
 theorem OMA.solution : type_of% @OMA.S_mo_346489.main := by
-  open OMA.Aux346489 in
-  refine ⟨⟨mk EG, mk EH, connG, connH, noniso triG triH, ?_⟩, ?_⟩
-  · exact @charpoly6 (fun _ _ => propDecidable _) (fun _ _ => propDecidable _)
-  intro n hn
-  refine ⟨(mk EG).map (Fin.castLEEmb hn), (mk EH).map (Fin.castLEEmb hn), ?_, ?_⟩
-  · exact noniso (by rw [SimpleGraph.cliqueFree_map_iff]; exact triG)
-      (by rw [SimpleGraph.cliqueFree_map_iff]; exact triH)
-  · rw [charpoly_map_emb, charpoly_map_emb, charpoly6g]
+  refine ⟨OMA.Aux346489.mk OMA.Aux346489.EG, OMA.Aux346489.mk OMA.Aux346489.EH, inferInstance, inferInstance,
+    OMA.Aux346489.charpoly6, ?_⟩
+  exact not_nonempty_iff.mp (OMA.Aux346489.noniso OMA.Aux346489.triG OMA.Aux346489.triH)
