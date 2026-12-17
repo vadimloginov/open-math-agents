@@ -44,8 +44,28 @@ printf '%s' "$FPATH" | grep -Eq "^(proofs|reductions|statements)/[A-Za-z0-9_.'-]
 # the head may not have moved since the check
 # The optional narrow advertisement still reads the live remote. Only a complete
 # positive reply can replace ls-remote. Shadow mode always uses the ordinary read.
+# 16 Dec: a read GitHub refused with gitmon fail-fast is noted for the dispatcher at once (tools/merger_backoff.sh
+# github_failfast_update pauses new admissions). The read's stderr goes to its own file, not the worker log, so the
+# end-of-worker log scan does not note it again.
+note_failfast() {  # $1 the read's stderr file
+  [[ -n ${OMA_FAILFAST_FILE:-} && -s $1 ]] && grep -qE 'gitmon refuses to schedule us|fail-fast:network' "$1" 2>/dev/null || return 0
+  date -u +%s >> "$OMA_FAILFAST_FILE" 2>/dev/null || :
+}
 alternate_head=0 current_seen=""
+# 16 Dec: .github/merger-api-refs 'on': live refs are confirmed through one GraphQL query first (verify_writer_head.py
+# --api-refs, the API budget was 97% unused) and read through Git only when the API does not confirm them: 42 of 64
+# merge-step failures 15:11-15:43Z were this head check finding GitHub's Git reads refused, after a finished review.
+api_refs_on() {
+  local ctl=""
+  { read -r ctl < "${GITHUB_WORKSPACE:-}/base/.github/merger-api-refs"; } 2>/dev/null || return 1
+  [[ ${ctl,,} == on ]]
+}
 verify_current_head() {
+  # A confirmed match only: a moved, closed or unreadable head is still decided by the Git read below
+  if api_refs_on && [[ $(python3 -I base/tools/verify_writer_head.py --api-refs "refs/pull/$PR/head" 2>/dev/null) == "$HEAD_SHA"$'\t'"refs/pull/$PR/head" ]]; then
+    echo "head: confirmed by the API" >&2
+    return 0
+  fi
   local policy="${GITHUB_WORKSPACE:-}/base/.github/merger-head-reads"
   local slot="${PWD##*/work_}" mode limit expiry extra start matched=no current narrow=0
   if [[ -n ${GITHUB_WORKSPACE:-} && -r $policy && $slot =~ ^[1-9][0-9]*$ ]] &&
@@ -70,7 +90,7 @@ verify_current_head() {
      (pool_checked_addition); then
     read_slow_group_head || return 1
   else
-    current=$(timeout -k 2 30 $G ls-remote origin "refs/pull/$PR/head" 2>/dev/null | cut -f1) || return 1
+    current=$(timeout -k 2 30 $G ls-remote origin "refs/pull/$PR/head" 2> gm_ls.err | cut -f1) || { note_failfast gm_ls.err; return 1; }
   fi
   if [[ $mode == shadow && $matched == yes && $current != "$HEAD_SHA" ]]; then
     echo "$(date -u +%H:%M:%S) writer head: shadow disagreement for #$PR" >> "$GITHUB_WORKSPACE/merger_out.txt"
@@ -146,6 +166,7 @@ read_slow_group_head() {
     fi
     if wait "$probe"; then api_rc=0; fi
   fi
+  note_failfast gm_head.err
   if [[ $result == g ]]; then
     # Git always wins, including an empty reply (the alternate-head path).
     if current=$(cut -f1 gm_head.out); then status=0; fi
@@ -184,6 +205,27 @@ fi
 TITLE=$(printf '%s' "${TITLE:-}" | LC_ALL=C tr '\001-\037\177' ' ' | LC_ALL=C sed -E 's/ +/ /g; s/^ //; s/ $//')
 shopt -s nocasematch; [[ $TITLE == '[site]'* ]] && TITLE=""; shopt -u nocasematch
 MSG="${TITLE:-$FPATH} (#$PR)"
+# The land audit (tools/land_audit.py): a file landed on the checking server's accept (LAND_AUDIT_REMOTE, set by
+# tools/verdict_one.sh: the main it was checked on, or "-") is named on a line of its own, in every commit made here.
+if [[ -n ${LAND_AUDIT_REMOTE:-} ]]; then
+  [[ $LAND_AUDIT_REMOTE =~ ^[0-9a-f]{40}$ ]] && MSG+=$'\n\n'"Land-audit: leanfast $FPATH $LAND_AUDIT_REMOTE" ||
+    MSG+=$'\n\n'"Land-audit: leanfast $FPATH"
+fi
+# A checking server's accept (its message names it, above) is never pushed on a main that has the land audit's stop
+# (.github/land-audit-stop): merge_alone reads the main it builds on, the group's leader the main its chain is built on
+# (land_hold_requests), right before the push; the slot is told so (exit 4: tools/verdict_one.sh land_audit_hold keeps
+# the review, its row and its file turn). A tree that cannot be read counts as the stop while the auditor's switch (the
+# dispatcher's base/.github/land-audit, first word) is on or shadow; off, absent or unreadable: as main.
+# The read uses the push's own git options and environment (push_context, push_env: a slot-objects group build's stage
+# needs its GIT_ALTERNATE_OBJECT_DIRECTORIES to see main's tree), so the main pushed is the main read.
+land_stop_on() {  # $1 a main commit, then the push's git options (and push_env, the caller's): 0 when the stop is on it
+  local out w
+  if out=$(env GIT_NO_LAZY_FETCH=1 ${push_env[@]+"${push_env[@]}"} $G "${@:2}" ls-tree "$1" -- .github/land-audit-stop 2>/dev/null); then
+    [[ -n $out ]]; return
+  fi
+  w=$(awk 'NF {print $1; exit}' "${GITHUB_WORKSPACE:-.}/base/.github/land-audit" 2>/dev/null) || w=""
+  [[ $w == on || $w == shadow ]]
+}
 ID=(-c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com")
 # one merge of a given file at a time on this runner (the merger works several pull requests at once, oldest first):
 # two copies of the same proof never race (nor sit in the same chain), and the one taken first (the older) goes first
@@ -301,7 +343,9 @@ merge_alone() {
       $G show "$MAIN:$FPATH" > gm_old.lean; $G show "$BLOB" > gm_new.lean
       read -r RES _ _ < <(python3 -I base/tools/prooflen.py gm_old.lean gm_new.lean)
       [ "$RES" = shorter ] || fail "not shorter than the proof on main" 2
+      python3 -I base/tools/prooflen.py --check-headers gm_old.lean gm_new.lean >/dev/null 2>&1 || fail "replacement proof removed -- Credit: or -- Source: header lines" 2
     fi
+    if [[ -n ${LAND_AUDIT_REMOTE:-} ]] && land_stop_on "$MAIN"; then fail "held: the land audit stop is on main ${MAIN:0:12}" 4; fi
     export GIT_INDEX_FILE="$PWD/gm_index"; rm -f "$GIT_INDEX_FILE"
     $G read-tree "$MAIN" && $G update-index --add --cacheinfo "100644,$BLOB,$FPATH" && TREE=$($G write-tree) || fail "cannot build the tree"
     unset GIT_INDEX_FILE
@@ -424,6 +468,7 @@ build_group() {
       $G show "$TIP:$F" > gm_old.lean; $G show "$B" > gm_new.lean
       read -r RES _ _ < <(python3 -I base/tools/prooflen.py gm_old.lean gm_new.lean)
       [ "$RES" = shorter ] || { printf '%s\tRULE\tnot shorter than the proof on main\n' "$R" >> gm_results; continue; }
+      python3 -I base/tools/prooflen.py --check-headers gm_old.lean gm_new.lean >/dev/null 2>&1 || { printf '%s\tRULE\treplacement proof removed -- Credit: or -- Source: header lines\n' "$R" >> gm_results; continue; }
     fi
     if [ "$INDEX_TIP" != "$TIP" ]; then
       rm -f "$IDX"
@@ -742,7 +787,9 @@ confirm_paced_refs() {
   local read_status=0
   python3 -I base/tools/verify_writer_head.py --paced-group "${group_refs[@]}" > gm_live_refs || read_status=$?
   if { (( read_status == 0 )) && [[ -s gm_live_refs ]]; } ||
-      { (( read_status != 75 )) && timeout -k 1 12 $G ls-remote --refs origin "${group_refs[@]}" > gm_live_refs; }; then
+      { (( read_status != 75 )) && timeout -k 1 12 $G ls-remote --refs origin "${group_refs[@]}" > gm_live_refs; } ||
+      { api_refs_on && python3 -I base/tools/verify_writer_head.py --api-refs "${group_refs[@]}" > gm_live_refs 2>/dev/null &&
+        grep -q $'\trefs/heads/main$' gm_live_refs && transfer_note+=" live=api" && live_api=1; }; then
     while read -r sha ref; do
       [[ $sha =~ ^[0-9a-f]{40}$ && $ref =~ ^(refs/heads/main|refs/pull/[0-9]+/head)$ ]] && live[$ref]=$sha
     done < gm_live_refs
@@ -795,22 +842,56 @@ confirm_oldest_paced_refs() {
   prefix_tried=1
   n=$((count / 2))
   (( n <= 8 )) || n=8
-  python3 -I base/tools/verify_writer_head.py --group "${group_refs[@]:0:n+1}" > gm_live_prefix || return 1
+  # One final Git advertisement in the existing eight-second window. For
+  # ordinary waves larger than twice the old prefix, ask for the remaining
+  # exact refs too. A missing or changed head ends the prefix. Never join
+  # partial advertisements or let a newer request jump past a gap.
+  local probe=$n minimum=$n i recovered=0
+  if (( count >= 17 && count <= 47 && ${#group_refs[@]} == count + 1 )) &&
+     [[ ${OMA_WRITER_SPACING:-} == 1 && -n ${GITHUB_WORKSPACE:-} &&
+        ! -e $GITHUB_WORKSPACE/budget_low && ! -e $GITHUB_WORKSPACE/writer-block-main ]] &&
+     group_builder_enabled 4; then
+    probe=$count
+  fi
+  if ! python3 -I base/tools/verify_writer_head.py --group "${group_refs[@]:0:probe+1}" > gm_live_prefix; then
+    if (( probe > minimum )); then log_prefix_probe "$count" 0 unavailable; fi
+    return 1
+  fi
   while read -r sha ref; do
-    [[ $sha =~ ^[0-9a-f]{40}$ && $ref =~ ^(refs/heads/main|refs/pull/[1-9][0-9]*/head)$ ]] || return 1
+    [[ $sha =~ ^[0-9a-f]{40}$ && $sha != 0000000000000000000000000000000000000000 &&
+       $ref =~ ^(refs/heads/main|refs/pull/[1-9][0-9]*/head)$ && -z ${live[$ref]+set} ]] || return 1
     live[$ref]=$sha
   done < gm_live_prefix
   [[ -n ${live[refs/heads/main]:-} ]] || return 1
-  local -a prefix=("${REQS[@]:0:n}") tail=("${REQS[@]:n}")
-  for r in "${prefix[@]}"; do
+  for (( i=0; i<probe; i++ )); do
+    r=${REQS[i]}
     IFS=$'\t' read -r pr head rest < "$Q/req/$r" &&
-      [[ $head =~ ^[0-9a-f]{40}$ && ${live[refs/pull/$pr/head]:-} == "$head" ]] || return 1
+      [[ $pr =~ ^[1-9][0-9]*$ && $head =~ ^[0-9a-f]{40}$ &&
+         ${group_refs[i+1]:-} == "refs/pull/$pr/head" && ${live[refs/pull/$pr/head]:-} == "$head" ]] || break
   done
-  REQS=("${tail[@]}")
-  retry_shared_group full-refs-unavailable
+  if (( probe > minimum )); then
+    if (( i >= minimum )); then recovered=$i; fi
+    log_prefix_probe "$count" "$recovered" answered
+  fi
+  (( i >= minimum )) || return 1
+  n=$i
+  local -a prefix=("${REQS[@]:0:n}") tail=("${REQS[@]:n}")
+  if (( ${#tail[@]} )); then
+    REQS=("${tail[@]}")
+    retry_shared_group full-refs-unavailable
+  fi
   REQS=("${prefix[@]}")
   MAIN=${live[refs/heads/main]}
   transfer_note=" verified-prefix=$n/$count"
+}
+
+# Only counts from this one response. Subsequent object and publication
+# checks still apply. Never write a probe diagnostic to the worker result.
+log_prefix_probe() {
+  local log="${GITHUB_WORKSPACE:-}/merger_out.txt"
+  [[ -n ${GITHUB_WORKSPACE:-} && -f $log ]] || return 0
+  printf '%s group recovery: requests=%d matched=%d result=%s\n' \
+    "$(date -u +%H:%M:%S)" "$1" "$2" "$3" >> "$log" || :
 }
 
 # An unavailable alternate ref defers only that review. Rebuild its peers
@@ -888,7 +969,7 @@ alone_pending() {
       name=${name#.alone.}
     else
       s=; IFS=$'\t' read -r s _ < "$f" 2>/dev/null
-      case "$s" in OK|JOURNALED|RULE|DEFER|FAIL) continue ;; esac
+      case "$s" in OK|JOURNALED|RULE|DEFER|FAIL|HOLD) continue ;; esac
     fi
     name=${name#*.*.}; name=${name%%.*}
     [[ $name =~ ^[1-9][0-9]*$ ]] && kill -0 "$name" 2>/dev/null && return 0
@@ -1392,7 +1473,7 @@ lead() {
     push_context=(); push_env=(); transfer_note=""; reused=0; pooled_count=0
     if (( complete_objects || handoff_request || recheck || ${#alt_prs[@]} )) ||
         [[ ${REQS[*]} == *.pool-* ]] || ! try_filtered_group; then
-      verified_main=""
+      verified_main=""; live_api=0
       if (( (paced || ${#alt_prs[@]}) && ! handoff_request )); then
         if ! confirm_paced_refs; then
           if [[ ${OMA_WRITER_SPACING:-} == 1 ]]; then retry_shared_group live-refs-unavailable
@@ -1402,7 +1483,15 @@ lead() {
         (( ${#REQS[@]} )) || return 0
         verified_main=$MAIN
       fi
-      fetch_group "$verified_main" || { sleep 5; continue; }
+      if ! fetch_group "$verified_main"; then
+        # main confirmed only by the API: Git is refusing, so no fetch retries while this group holds the lock
+        if (( live_api )); then
+          if [[ ${OMA_WRITER_SPACING:-} == 1 ]]; then retry_shared_group live-refs-unavailable
+          else finish_group DEFER; fi
+          return 0
+        fi
+        sleep 5; continue
+      fi
       if [[ ${REQS[*]} == *.pool-* ]]; then
         verify_pooled_additions || { finish_group DEFER; return 0; }
         (( ${#REQS[@]} )) || return 0
@@ -1418,6 +1507,8 @@ lead() {
       transfer_note+=" alt=${#alt_prs[@]}"
     fi
     T2=$(date +%s.%N)
+    # (the land audit's stop on MAIN: its checking server's accepts held, the rest of the chain built again without them)
+    if [[ $TIP != "$MAIN" ]] && land_hold_requests; then continue; fi
     reason=unbuilt-request; push_refused=0
     # An incomplete mixed group is retried as a whole. In particular a RULE
     # decision must also describe a currently eligible head against live main.
@@ -1603,6 +1694,20 @@ lead() {
   fi
 }
 
+land_hold_requests() {  # 0: a request of this chain (gm_results OK) lands a checking server's accept and MAIN has the stop
+  local R S X P H F M PID B64 SRC held=0 stop=""
+  while IFS=$'\t' read -r R S X; do
+    [[ $S == OK && -f $Q/req/$R ]] || continue
+    IFS=$'\t' read -r P H F M PID B64 SRC < "$Q/req/$R" || continue
+    printf '%s' "$B64" | base64 -d 2>/dev/null | grep -q '^Land-audit: leanfast ' || continue
+    if [[ -z $stop ]]; then stop=0; ! land_stop_on "$MAIN" "${push_context[@]}" || stop=1; fi
+    (( stop )) || return 1
+    printf 'HOLD\t-\n' > "$Q/res/.$R" && mv "$Q/res/.$R" "$Q/res/$R"; rm -f "$Q/req/$R"; held=1
+    echo "group: #$P held, the land audit stop is on main ${MAIN:0:12}" >&2
+  done < gm_results
+  (( held ))
+}
+
 finish_group() {
   local status=$1 request
   shift
@@ -1651,17 +1756,18 @@ for (( ROUND=1; ROUND<=12; ROUND++ )); do
   if [ -f "$Q/res/$RID" ]; then
     IFS=$'\t' read -r S X < "$Q/res/$RID"
     # Handed back alone: say so before the result disappears, so no leader starts a requeue gap meanwhile.
-    case "$S" in OK|JOURNALED|RULE|DEFER|FAIL) ;; *) : > "$Q/res/.alone.$RID" ;; esac
+    case "$S" in OK|JOURNALED|RULE|DEFER|FAIL|HOLD) ;; *) : > "$Q/res/.alone.$RID" ;; esac
     rm -f "$Q/res/$RID"
     (( LOCKED )) && flock -u 8
     if [[ $RID == *.handoff ]]; then
-      case "$S" in JOURNALED|RULE) ;; *) fail "handed-off review needs the ordinary retry queue" 3 ;; esac
+      case "$S" in JOURNALED|RULE|HOLD) ;; *) fail "handed-off review needs the ordinary retry queue" 3 ;; esac
     fi
     case "$S" in
       OK) echo "$X"; exit 0 ;;
       JOURNALED) : > writer-receipt.flag; echo "$X"; exit 0 ;;
       RULE) fail "$X" 2 ;;
       DEFER) fail "durable group publication not confirmed" 3 ;;
+      HOLD) fail "held: the land audit stop is on main" 4 ;;
       FAIL) fail "$X" ;;
       *) (( ! alternate_head )) || fail "alternate head needs a freshly confirmed group" 3; merge_alone ;;
     esac
