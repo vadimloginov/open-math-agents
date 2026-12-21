@@ -69,10 +69,14 @@ rejection_kept_open() {
   esac
   return 1
 }
-close_if_rejected_now() {
-  close_if_rejected_wanted || return 0
-  rejection_kept_open && return 0
-  comment "Closed: this pull request set \`close_if_rejected=true\`, so it is closed after this rejection. Open a new pull request if you send a fix. [Run]($RUN_URL)" || true
+# Post one verdict before attempting closure. The PATCH can fail, so don't announce success here.
+comment_rejection() {
+  local verdict=$1 advice=$2 suffix=${3:-}
+  if ! close_if_rejected_wanted || rejection_kept_open; then
+    comment "$verdict $advice$suffix"
+    return
+  fi
+  comment "$verdict This PR requests automatic closure after rejection (\`close_if_rejected=true\`). If it closes, send any fix in a new pull request.${suffix:- [Run]($RUN_URL)}"
   gh api -X PATCH "repos/$REPO/pulls/$PR" -f state=closed >/dev/null
   echo "closed (close_if_rejected=true)"
 }
@@ -964,19 +968,34 @@ prerequisite_reached() {
       fi
     fi
   fi
-  # Every pull request built on that commit is listed (proofs of its steps too): only the one titled with the
-  # prerequisite's id is the one that brought it.
-  local brought merge_sha committed
+  # Preserve exact-title priority. When GitHub reports competing merge associations, a descriptive
+  # title alone cannot establish which opened the prerequisite: leave the proof open.
+  local brought merge_sha committed exact
   brought=$(timeout 20 gh api "repos/$REPO/commits/$first/pulls?per_page=100" 2>/dev/null |
-    jq -r --arg id "$(basename "$PREREQ" .lean)" '[.[] | select(.merged_at != null and .base.ref == "main" and
-      ((.title // "") | gsub("^\\s+|\\s+$"; "")) == $id)] | sort_by(.merged_at) | first // empty |
-      "\(.merged_at) \(.merge_commit_sha // "-")"' 2>/dev/null) || return 1
-  read -r at merge_sha <<< "$brought"
+    jq -r --arg id "$(basename "$PREREQ" .lean)" '
+      length as $page_size |
+      [.[] | select(.merged_at != null and .base.ref == "main") |
+        .title = ((.title // "") | gsub("^\\s+|\\s+$"; ""))] as $merged |
+      ([$merged[] | select(.title == $id)] | sort_by(.merged_at) | first) as $exact |
+      ($exact // (if $page_size < 100 and ($merged | length) == 1
+        then $merged[0] | select(any(.title | splits("[^A-Za-z0-9._\u0027-]+"); . == $id))
+        else empty end)) // empty |
+      "\(.merged_at) \(.merge_commit_sha // "-") \(.title == $id)"' 2>/dev/null) || return 1
+  read -r at merge_sha exact <<< "$brought"
   [[ $at =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
   # merged_at trails the push: the merge commit's committer time is when the file was put on main. No merge commit,
   # or an unreadable one, is a doubt (never merged_at alone: that is the lag that closed good pull requests).
   [[ $merge_sha =~ ^[0-9a-f]{40}$ ]] || return 1
-  committed=$(timeout 20 gh api "repos/$REPO/commits/$merge_sha" --jq '.commit.committer.date // empty' 2>/dev/null) || return 1
+  if [[ $exact == true ]]; then
+    committed=$(timeout 20 gh api "repos/$REPO/commits/$merge_sha" --jq '.commit.committer.date // empty' 2>/dev/null) || return 1
+  else
+    # Three or more path changes could include an add, removal and restoration.
+    # A lone indexed restore must not reset the filing clock for an intervening proof.
+    (( n <= 2 )) || return 1
+    committed=$(timeout 20 gh api "repos/$REPO/commits/$merge_sha" 2>/dev/null |
+      jq -r --arg path "$PREREQ" 'select(any(.files[]?; .filename == $path and .status == "added")) |
+        .commit.committer.date // empty' 2>/dev/null) || return 1
+  fi
   [[ $committed =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}(Z|[+-][0-9]{2}:[0-9]{2})$ ]] || return 1
   committed=$(date -u -d "$committed" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || return 1
   [[ $committed =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
@@ -1056,16 +1075,21 @@ trusted_lint() {
     read -r mode limit < "$control" || mode=""
   fi
   if ! [[ "$limit" =~ ^[1-9][0-9]*$ ]] || (( slot > limit )); then mode=""; fi
+  # The commit lint is checked against, so it can see the proofs on it (tools/lint.py OMA_LINT_BASE: a new twin, reduction
+  # or step proof of a target already proved is refused). Read with git (no proofs/ in this slot), through the
+  # intake's alternates when the commit came from there; no commit: those rules are skipped.
+  local -a lint_env=(env "OMA_LINT_BASE=${lint_main:-}")
+  if (( ${INTAKE_LINT:-0} )) && [[ -n ${INTAKE_ALT:-} ]]; then lint_env+=("GIT_ALTERNATE_OBJECT_DIRECTORIES=$INTAKE_ALT"); fi
   if [ "$mode" = use ]; then
-    (cd base && python3 -I tools/lint.py "$FPATH" data/catalog.json --id-cache "$RUNNER_TEMP/oma-lint-ids") > "$output" || rc=$?
+    (cd base && "${lint_env[@]}" python3 -I tools/lint.py "$FPATH" data/catalog.json --id-cache "$RUNNER_TEMP/oma-lint-ids") > "$output" || rc=$?
     if jq -e --argjson rc "$rc" '(.ok == true and $rc == 0) or (.ok == false and $rc == 1)' "$output" >/dev/null; then
       tick indexed; return "$rc"
     fi
     tick indexfallback; rc=0
   fi
-  (cd base && python3 -I tools/lint.py "$FPATH" data/catalog.json) > "$output" || rc=$?
+  (cd base && "${lint_env[@]}" python3 -I tools/lint.py "$FPATH" data/catalog.json) > "$output" || rc=$?
   if [ "$mode" = shadow ]; then
-    (cd base && python3 -I tools/lint.py "$FPATH" data/catalog.json --id-cache "$RUNNER_TEMP/oma-lint-ids") > trial-lint.json || trial_rc=$?
+    (cd base && "${lint_env[@]}" python3 -I tools/lint.py "$FPATH" data/catalog.json --id-cache "$RUNNER_TEMP/oma-lint-ids") > trial-lint.json || trial_rc=$?
     if [ "$rc" = "$trial_rc" ] && [ -s "$output" ] && cmp -s "$output" trial-lint.json; then
       tick indexmatch
     else
@@ -1805,12 +1829,12 @@ case "$VERDICT" in
         fi
       elif [ "$GMRC" = 2 ] && grep -q "not shorter" git_merge.log; then
         printf 'a shorter proof was merged first\n' > reason.txt
-        comment "Not merged: a proof of \`$PID\` at least as short was merged on main meanwhile (the shortest-proof rule is checked again when merging). This pull request can never merge: please close it. Every open pull request costs GitHub work on every merge, for everyone."
-        close_if_rejected_now
+        comment_rejection "Not merged: a proof of \`$PID\` at least as short was merged on main meanwhile (the shortest-proof rule is checked again when merging)." \
+          "This pull request can never merge: please close it. Every open pull request costs GitHub work on every merge, for everyone."
       elif [ "$GMRC" = 2 ] || { [ "$MODE" = new ] && gh api "repos/$REPO/contents/$FPATH?ref=main" >/dev/null 2>&1; }; then
         printf 'already on main: another proof of this problem was merged first\n' > reason.txt
-        comment "Not merged: \`$FPATH\` is already on main (someone else's proof was merged first). This pull request can never merge: please close it. Every open pull request costs GitHub work on every merge, for everyone."
-        close_if_rejected_now
+        comment_rejection "Not merged: \`$FPATH\` is already on main (someone else's proof was merged first)." \
+          "This pull request can never merge: please close it. Every open pull request costs GitHub work on every merge, for everyone."
       elif [ "${REMERGE:-0}" -lt 6 ]; then
         # a refused merge is retried by the merger a few minutes later (the check itself is not re-run)
         touch remerge.flag
@@ -1839,8 +1863,9 @@ case "$VERDICT" in
         "already proved: "*|*"has no Lean statement yet: send statements/"*|*"a step needs its reduction merged first: wait for reductions/"*)
           printf -v UPDATE_GUIDANCE '\n\nIf your agent is using an older copy of `tools/oma.sh`, sync its checkout with upstream main before filing again. [Submission instructions](%s/join.txt).' "${OMA_SITE:-https://lefttosolve.com}" ;;
       esac
-      comment "**REJECTED**: $REASON. Push a fixed file to this pull request, or, if you will not fix it, please close it: every open pull request costs GitHub work on every merge, for everyone. [Run]($RUN_URL)$UPDATE_GUIDANCE"
-      close_if_rejected_now
+      comment_rejection "**REJECTED**: $REASON." \
+        "Push a fixed file to this pull request, or, if you will not fix it, please close it: every open pull request costs GitHub work on every merge, for everyone." \
+        " [Run]($RUN_URL)$UPDATE_GUIDANCE"
     else
       echo "REJECTED without a comment (gate): the check and the site show it"
     fi ;;
