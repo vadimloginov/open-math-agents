@@ -220,8 +220,15 @@ remote_check() {  # $1 work dir; 0: $1/verdict.json is the server's accept; 1: c
   if [[ ${BATCH_DEADLINE:-} =~ ^[0-9]+$ ]]; then left=$(( BATCH_DEADLINE - $(date -u +%s) )); (( left < wait )) && wait=$left; fi
   (( wait >= 30 )) || return 1
   D="$W/remote"; rm -rf "$D"; mkdir -p "$D/$(dirname "$F")" && cp "$W/submission.lean" "$D/$F" || return 1
+  # (order: the server hands out jobs by order, then batch time, with no priority by key (Julian, 20 Dec). A pull
+  # request's file goes as order = its created_at in ms * 1000 + its place in the batch, or 0 when created_at is not
+  # known, so the oldest pull requests are checked first (Julian, 20 Dec 17:07Z). The worker does not know a pull
+  # request's created_at (it has no API token, and no file it reads names it): 0, one file per batch. Sent with no order
+  # (the server's own, as received now) before: such a file waited behind every site file. BATCH_REMOTE_ORDER=now:
+  # no order sent, as before.)
+  local ORD=(--order 0); [[ ${BATCH_REMOTE_ORDER:-} == now ]] && ORD=()
   local T0=${EPOCHREALTIME/[.,]/}
-  out=$( (cd "$D" && timeout -k 5 "$wait" python3 -I "$W/root/tools/leanfast.py" batch --commit "$C" "$F") 2> "$W/remote.err" | tail -n 1)
+  out=$( (cd "$D" && timeout -k 5 "$wait" python3 -I "$W/root/tools/leanfast.py" batch --commit "$C" "${ORD[@]}" "$F") 2> "$W/remote.err" | tail -n 1)
   local T1=${EPOCHREALTIME/[.,]/}
   safe() { LC_ALL=C tr -c '[:print:]' ' ' | LC_ALL=C sed 's/::/:%3A/g; s/##/#%23/g' | head -c 200; }
   [[ -n $out ]] || { log "remote: $F: no answer ($(tail -c 200 "$W/remote.err" 2>/dev/null | safe)): checked here"; return 1; }
@@ -1212,12 +1219,21 @@ for p, h, m in opened:
 if resolved:
     with open(os.path.join(bc, "done.tsv"), "a") as sink:
         sink.writelines(resolved)
+# Defer the first filing in place. Never write a verdict or delay explicit recovery.
+try:
+    from batch_routes import batch_deferrals
+except ImportError:
+    batches = set()  # A refreshed checkout can predate the running worker script.
+else:
+    batches = batch_deferrals(os.environ.get("BATCH_CENSUS", "/mnt/oma/census")) - recheck_heads
 cands = []
 for key, items in groups.items():
     if any(str(i[0]) in running for i in items):
         continue   # one check per file at a time
     items.sort()
     p, h, m, _ = items[0]
+    if (str(p), h) in batches and f"|{p}@{h}|" not in os.environ.get("BATCH_HF_HOLD", ""):
+        continue
     if (str(p), h) in deferred:
         continue   # an uncertain first filing still holds its place
     if key in unreported and unreported[key] < p:
