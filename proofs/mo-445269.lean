@@ -11,9 +11,13 @@ open BoxIntegral BoxIntegral.IntegrationParams
 
 theorem OMA.solution : type_of% @OMA.S_mo_445269.main := by
   classical
-  intro E _ _ _ n C hne hclosed hconv f Df S Δ hs hc hd hb hm
+  intro n E _ _ _ f Df S C Δ hconv hclosed hne hs hc hd hm hb
   obtain ⟨c, hcm⟩ := hne
   let I : Box (Fin (n+1)) := ⟨0, 1, fun _ => zero_lt_one⟩
+  have hIcc : Box.Icc I = Set.pi Set.univ fun _ : Fin (n + 1) => Set.Icc (0 : ℝ) 1 := by
+    rw [Box.Icc_def, Set.pi_univ_Icc]
+    rfl
+  rw [← hIcc] at hc hd hm hb
   let A : (Fin (n+1) → ℝ) →L[ℝ] (Fin (n+1) → E) :=
     (ContinuousLinearMap.proj (R := ℝ) (φ := fun _ : Fin (n+1) => ℝ) 0).smulRight
       (Pi.single 0 c)
@@ -43,7 +47,9 @@ theorem OMA.solution : type_of% @OMA.S_mo_445269.main := by
     apply HasIntegral.integral_eq
     refine (hasIntegral_congr _ _ (f₂ := fun _ => Δ i) ?_ (Set.eqOn_refl _ _) _).mpr ?_
     · intro y hy
-      exact hb i y hy
+      have h0 := hb i _ (Box.mapsTo_insertNth_face_Icc (I := I)
+        (Set.left_mem_Icc.mpr (I.lower_le_upper i)) hy)
+      simpa [Fin.update_insertNth, I] using h0
     · simpa only [BoxAdditiveMap.volume_apply, Box.face_upper, Box.face_lower, I,
         Pi.one_apply, Pi.zero_apply, sub_zero, Finset.prod_const_one, one_smul] using
         (hasIntegral_const (I := I.face i) (l := GP) (vol := BoxAdditiveMap.volume) (Δ i))
@@ -60,4 +66,5 @@ theorem OMA.solution : type_of% @OMA.S_mo_445269.main := by
   · intro J _
     by_cases h : π.tag J ∈ S
     · simp [D, h, A, Pi.single_apply, hcm]
-    · simpa only [D, if_neg h] using hm _ ⟨π.tag_mem_Icc J, h⟩
+    · have := hm _ ⟨π.tag_mem_Icc J, h⟩
+      simpa only [D, if_neg h, Pi.basisFun_apply] using this
